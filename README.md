@@ -630,3 +630,8 @@ put DLLs there that you trust, and say so when you report a crash.
 
 GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not covered is named in
 [docs/asset-policy.md](docs/asset-policy.md).
+The original Foxhound/Victory project remains licensed under GPL-3.0-or-later.
+
+Independently authored experimental components within crates/experimental-memory/ are licensed under AGPL-3.0-only, as declared in the crate manifest and accompanying license file.
+
+Existing upstream copyright notices and licensing terms are preserved. Combined distribution is subject to the applicable provisions of GPLv3 and AGPLv3, including Section 13.
