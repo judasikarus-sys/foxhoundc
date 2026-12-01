@@ -1,4 +1,5 @@
 #include "bc7_residual.h"
+#include "cache_analytics.h"
 
 #if defined(__GNUC__) && defined(__x86_64__)
 #include <immintrin.h>
@@ -53,6 +54,19 @@ extern "C" int32_t fox_bc7_residual_cpp(int32_t count, const int32_t *base,
         const auto mask = 65535u << shift;
         const auto endpoint = static_cast<uint32_t>(base[i]) & mask;
         output[i] = static_cast<int32_t>((endpoint + (residual << shift)) & 65535u);
+    }
+    return 0;
+}
+
+extern "C" int32_t fox_demand_ema_cpp(int32_t count, double alpha,
+    const double *previous, const double *observed, double *output)
+{
+    if (count < 0 || !(alpha >= 0.0 && alpha <= 1.0)) {
+        return 1;
+    }
+    const auto history_weight = 1.0 - alpha;
+    for (int32_t i = 0; i < count; ++i) {
+        output[i] = history_weight * previous[i] + alpha * observed[i];
     }
     return 0;
 }

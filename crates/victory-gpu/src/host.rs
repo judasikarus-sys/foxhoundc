@@ -3439,6 +3439,7 @@ struct CardTake {
 
 /// A published submission ([`split_send`]), for [`sender`].
 struct Handoff {
+    ready_at: std::time::Instant,
     /// Its number among the submissions started, and its fence value.
     number: u64,
     fence: u64,
@@ -3468,6 +3469,10 @@ static SENDS_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 /// microseconds it worked, of them waiting for landings; microseconds other
 /// submissions waited for it ([`wait_sent`]).
 static SEND_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Cumulative and maximum ready-to-sender delay in this frame window.
+static SEND_READY_US: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// A submission is published ([`split_send`]): the sender sends it.
 fn publish(handoff: Box<Handoff>) {
@@ -6525,6 +6530,9 @@ impl Host {
     /// ([`split_send`]), without the submission lock.
     fn send_published(&self, mut h: Handoff) {
         let began = std::time::Instant::now();
+        let delay = (began - h.ready_at).as_micros() as u64;
+        SEND_READY_US[0].fetch_add(delay, Ordering::Relaxed);
+        SEND_READY_US[1].fetch_max(delay, Ordering::Relaxed);
         let split = Split::begin_sending();
         let mut stage = crate::timeline::span("sending: copies in the card's memory");
         // The compare's results start from the beginning only when no plan
@@ -6592,12 +6600,12 @@ impl Host {
             h.lists.push(Some(behind));
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
-        let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        let cuts = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied());
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
             let mut from = 0;
-            for to in cuts.into_iter().chain([h.lists.len()]) {
+            for to in cuts.chain([h.lists.len()]) {
                 self.queue.ExecuteCommandLists(&h.lists[from..to]);
                 from = to;
             }
@@ -7130,6 +7138,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
             let handoff = Handoff {
+                ready_at: std::time::Instant::now(),
                 number: this_submission,
                 fence: *submitted,
                 lists,
@@ -10993,13 +11002,28 @@ impl Meter {
             }
         }
         {
-            let [own, asking, still, all] =
-                [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+            let [own, asking, still, all, source_copy, detile] =
+                [0, 1, 2, 3, 4, 5].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
             if all >= 1.0 {
                 tracing::info!(
                     "texture refreshes per frame, all threads: {all:.1} ms, of them {own:.1} ms waiting for a texture another thread \
                      is refreshing, {asking:.1} ms asking the write watch and the guards, {still:.1} ms waiting for title memory to \
                      hold still (the runtime remapping it); the rest is reading, hashing and detiling"
+                );
+            }
+            let [send_ready, send_peak] = SEND_READY_US.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+            let direct_bytes = crate::texture::DIRECT_WATCHED_BYTES.swap(0, Ordering::Relaxed);
+            if source_copy + detile > 0.0 || send_ready > 0 || direct_bytes > 0 {
+                tracing::info!(
+                    dirty_collection_ms_per_frame = asking,
+                    memory_pin_ms_per_frame = still,
+                    source_copy_ms_per_frame = source_copy,
+                    watched_direct_bytes_per_frame = direct_bytes as f64 / frames,
+                    detile_ms_per_frame = detile,
+                    buffer_refresh_and_copy_ms_per_frame = copy_ms,
+                    ready_to_sender_ms_per_frame = send_ready as f64 / 1000.0 / frames,
+                    ready_to_sender_peak_us = send_peak,
+                    "texture refresh and submission handoff"
                 );
             }
             let [through, left, filled, short] =

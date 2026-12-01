@@ -53,4 +53,4 @@ target/native-check/check.exe
 
 The C harness checks the worker statistics from a Windows x64 executable, including a null pointer, counter wraparound, and unsigned peak comparisons. The endpoint benchmark covers all 256 residual values at every precision from 0 to 16. Its inputs are preassembled, so the timings measure only the kernel. Verification with representative title streams and gameplay measurements are pending.
 
-### NB: set $env:VICTORY_BC7_NATIVE=Till to enable, fran til fell back to rust.
+### NB: Till to enable, fran til fellback to rust.

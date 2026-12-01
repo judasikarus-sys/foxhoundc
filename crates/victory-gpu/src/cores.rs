@@ -4,7 +4,7 @@
 
 /// The system's processor sets of group 0: each one's id and its efficiency
 /// class (higher is faster).
-fn cpu_sets() -> Vec<(u32, u8)> {
+pub(crate) fn cpu_sets() -> Vec<(u32, u8)> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -32,7 +32,7 @@ fn cpu_sets() -> Vec<(u32, u8)> {
 }
 
 /// The sets of the fastest class, if there are slower ones too.
-fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
+pub(crate) fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
     let fast: Vec<u32> = sets.iter().filter(|c| c.1 == best).map(|c| c.0).collect();
     if fast.len() == sets.len() { Vec::new() } else { fast }

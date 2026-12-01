@@ -19,6 +19,7 @@ use crate::shader::{MAX_FILE, Source, sources};
 
 #[derive(Default)]
 struct Tally {
+    stages: [std::time::Duration; 6],
     containers: usize,
     duplicates: usize,
     programs: usize,
@@ -91,6 +92,7 @@ impl Tally {
     }
 
     fn merge(&mut self, other: Tally) {
+        for (total, add) in self.stages.iter_mut().zip(other.stages) { *total += add; }
         self.containers += other.containers;
         self.duplicates += other.duplicates;
         self.programs += other.programs;
@@ -275,45 +277,31 @@ pub fn run(
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
-    for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
+    shader_file_batches(&paths, false, |files| {
+        let jobs: Vec<_> = files.iter().flat_map(|(path, data)| {
+            sources(data).into_iter().map(move |source| (path, source))
+        }).collect();
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..threads.min(jobs.len()) {
+                scope.spawn(|| {
+                    let mut t = Tally { list, ..Tally::default() };
+                    let mut checks = Checks {
+                        keep: (!pairs.is_empty()).then(|| kept.clone()),
+                        validator: validate.then(|| Validator::load(dll.as_deref()).ok()).flatten(),
+                        host: pipelines.then(|| Host::new(false).ok().map(|h| (h, host::stub_ps()))).flatten(),
+                    };
+                    while let Some((path, job)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        translate(job, path, &seen, &mut t, &mut checks);
+                    }
+                    lock(&total).merge(t);
+                });
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        let mut t = Tally {
-                            list,
-                            ..Tally::default()
-                        };
-                        let mut checks = Checks {
-                            keep: (!pairs.is_empty()).then(|| kept.clone()),
-                            validator: validate
-                                .then(|| Validator::load(dll.as_deref()).ok())
-                                .flatten(),
-                            host: pipelines
-                                .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
-                        };
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
-                        }
-                        lock(&total).merge(t);
-                    });
-                }
-            });
-        }
-    }
+        });
+    });
     let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
+    let [parse, ir, transform, emit, compile, hash] = t.stages.map(|d| d.as_secs_f64() * 1000.0);
+    println!("worker totals in ms: parsing {parse:.1}, IR {ir:.1}, transforms {transform:.1}, DXIL emission {emit:.1}, driver pipeline compilation {compile:.1}, hashing {hash:.1}");
     println!(
         "containers   {} ({} duplicates skipped)",
         t.containers, t.duplicates
@@ -416,68 +404,114 @@ fn may_hold_shaders(path: &std::path::Path) -> bool {
     }
 }
 
-/// Every shader found into the cache runs translate from.
-pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
-    let cfg = victory_core::Config::load()?;
-    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    let paths = crate::default_paths(paths)?;
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let started = std::time::Instant::now();
-    let seen = Mutex::new(HashSet::new());
-    let done = AtomicUsize::new(0);
-    let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
-    for root in &paths {
+/// Bound resident input batches, while letting the largest allowable file run alone.
+fn shader_file_batches(paths: &[PathBuf], filter: bool, mut work: impl FnMut(&[(PathBuf, Vec<u8>)])) {
+    let mut files = Vec::new();
+    let mut bytes = 0u64;
+    for root in paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file()
-                || !may_hold_shaders(entry.path())
-                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
-            {
+            if !entry.file_type().is_file() || filter && !may_hold_shaders(entry.path()) {
                 continue;
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.len() > MAX_FILE {
                 continue;
-            };
-            let jobs = sources(&data);
+            }
+            if !files.is_empty() && (files.len() >= 128 || bytes + meta.len() > 64 << 20) {
+                work(&files);
+                files.clear();
+                bytes = 0;
+            }
+            if let Ok(data) = std::fs::read(entry.path()) {
+                bytes += data.len() as u64;
+                files.push((entry.into_path(), data));
+            }
+        }
+    }
+    if !files.is_empty() {
+        work(&files);
+    }
+}
+
+/// Every shader found into the cache runs translate from.
+#[cfg(windows)]
+pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+    use victory_hle::modules::d3d12x::{offline_shaders as offline, use_shader_cache};
+    let cfg = victory_core::Config::load()?;
+    use_shader_cache(cfg.cache_subdir("shaders")?);
+    let paths = crate::default_paths(paths)?;
+    let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    anyhow::ensure!(threads != 0, "shader worker count must be positive");
+    let started = std::time::Instant::now();
+    let done = AtomicUsize::new(0);
+    let hits = AtomicUsize::new(0);
+    let duplicates = AtomicUsize::new(0);
+    let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    let times = offline::run(threads, |session| {
+        shader_file_batches(&paths, true, |files| {
+            let mut work: Vec<_> = files.iter().flat_map(|(_, file)| sources(file)).collect();
+            // Larger raw containers tend to take longer; dynamic stealing
+            // keeps the tail short when estimates differ from actual costs.
+            work.sort_unstable_by_key(|source| std::cmp::Reverse(match source {
+                Source::Raw { data, .. } => data.len(),
+                Source::Packed(_) => 0,
+            }));
             let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else { continue };
-                            let hash = blake3::hash(&bytes);
-                            if !lock(&seen).insert(hash) {
-                                continue;
-                            }
-                            match victory_hle::modules::d3d12x::precompile(&bytes) {
-                                Ok(_) => {
+            let active = threads.min(work.len());
+            std::thread::scope(|scope| {
+                for _ in 0..active {
+                    scope.spawn(|| {
+                        offline::prefer_fast_cores(active);
+                        while let Some(source) = work.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let Some(bytes) = source.bytes() else { continue };
+                            match session.prepare(&bytes) {
+                                Ok(offline::Outcome::Duplicate) => {
+                                    duplicates.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Ok(outcome) => {
+                                    if matches!(outcome, offline::Outcome::Hit) {
+                                        hits.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                                     if n.is_multiple_of(1000) {
-                                        println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
+                                        println!("{n} shaders processed, {:.2} s", started.elapsed().as_secs_f64());
                                     }
                                 }
                                 Err(why) => {
-                                    let mut failed = lock(&failed);
-                                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                                    lock(&failed).entry(why).or_insert_with(|| (0,
+                                        blake3::hash(&bytes).to_hex()[..16].to_owned())).0 += 1;
                                 }
                             }
                         }
                     });
                 }
             });
-        }
-    }
+        });
+    }).map_err(anyhow::Error::msg)?;
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
-        "{} shaders in the cache, {} do not translate, {:.0} s",
-        done.load(Ordering::Relaxed),
-        failed.values().map(|f| f.0).sum::<usize>(),
-        started.elapsed().as_secs_f64()
+        "{} shaders in the cache ({} hits, {} duplicate inputs), {} do not translate, {:.2} s",
+        done.load(Ordering::Relaxed), hits.load(Ordering::Relaxed), duplicates.load(Ordering::Relaxed),
+        failed.values().map(|f| f.0).sum::<usize>(), started.elapsed().as_secs_f64()
     );
+    println!("worker totals in ms: hashing {:.1}, cache read/decode {:.1}, translation {:.1}, encoding {:.1}, cache writing {:.1}",
+        times[0], times[1], times[2], times[3], times[4]);
     for (why, (n, hash)) in failed {
         println!("  {n:>5}  {why}  (e.g. {hash})");
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn precompile(_: Vec<PathBuf>, _: Option<usize>) -> Result<()> {
+    anyhow::bail!("no shader cache on this host")
+}
+
+fn timed<T>(time: &mut std::time::Duration, work: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let result = work();
+    *time += start.elapsed();
+    result
 }
 
 fn translate(
@@ -493,7 +527,7 @@ fn translate(
     };
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
-    let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    let hash = timed(&mut t.stages[5], || blake3::hash(&bytes).to_hex()[..16].to_owned());
     // Diagnostics: `VICTORY_TRANSLATE_ONLY=<hash prefix>,...` translates
     // those containers alone.
     static ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -510,7 +544,7 @@ fn translate(
     }
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
-    let Ok(container) = Container::parse(&bytes) else {
+    let Ok(container) = timed(&mut t.stages[0], || Container::parse(&bytes)) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
     let Some(dxil) = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC)).map(|p| p.data) else {
@@ -518,7 +552,7 @@ fn translate(
     };
     // `~`: the hash of the code alone; containers that differ only around
     // it are translated once, the others listed as duplicates of it.
-    let code = blake3::hash(dxil);
+    let code = timed(&mut t.stages[5], || blake3::hash(dxil));
     let code8 = code.to_hex()[..8].to_owned();
     let example = || format!("{} ~{code8}", example());
     // `VICTORY_DUMP_MATCH=<dir>;<text>|<text>...`: the containers whose
@@ -546,7 +580,7 @@ fn translate(
         }
         return;
     }
-    let programs = match native_programs(dxil) {
+    let programs = match timed(&mut t.stages[0], || native_programs(dxil)) {
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
@@ -570,15 +604,15 @@ fn translate(
 fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
     for p in programs {
         t.programs += 1;
-        match victory_shader::spill::build(&p) {
+        match timed(&mut t.stages[1], || victory_shader::spill::build(&p)) {
             Ok(program) => {
                 t.translated += 1;
                 t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
                 // Per-lane descriptors are traced on the per-lane form; its
                 // failure is listed after the resources' and I/O's.
-                let structured = structure::structure(&program);
+                let structured = timed(&mut t.stages[2], || structure::structure(&program));
                 let lanes = structured.as_ref().ok();
-                let res = match resource::track(&program, &p.layout, p.stage, lanes) {
+                let res = match timed(&mut t.stages[2], || resource::track(&program, &p.layout, p.stage, lanes)) {
                     Ok(r) => {
                         tally_resources(&p, &r, t);
                         Some(r)
@@ -599,7 +633,7 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 let mut raised = None;
                 if graphics || compute || p.stage == HwStage::Ms {
                     t.io_programs += usize::from(graphics);
-                    match io::raise(&program, &p) {
+                    match timed(&mut t.stages[2], || io::raise(&program, &p)) {
                         Ok(r) => {
                             if graphics {
                                 tally_io(&r, t);
@@ -631,7 +665,7 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit(container, &p, &program, &s, &i, &r) {
+                    match timed(&mut t.stages[3], || emit::emit(container, &p, &program, &s, &i, &r)) {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;
@@ -731,12 +765,12 @@ fn check(
         );
     }
     if let Some((h, stub_ps)) = &checks.host {
-        let made = match shader.stage {
+        let made = timed(&mut t.stages[4], || match shader.stage {
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
             HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
             _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
-        };
+        });
         match made {
             Ok(()) => {
                 *counter(t, shader.stage, 3) += 1;

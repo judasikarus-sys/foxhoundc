@@ -3446,6 +3446,7 @@ impl State {
                 Some(0) => None,
                 _ => rest(0, || host.texture_slot_checked(index)),
             };
+            let changed_without_notice = checked.is_some();
             if let Some((at, len, print, looks, uploaded)) = checked {
                 let looked = timed(0, || crate::texture::fingerprint(at, len));
                 if looked == print {
@@ -3472,6 +3473,9 @@ impl State {
                     tracing::warn!(
                         first_level = first,
                         blocks_shown_elsewhere = elsewhere.len(),
+                        mapping_epoch = crate::watch::changes(),
+                        slot_write = write,
+                        sample_mapped = crate::texture::mapped_bytes(at as *const u8, len as usize),
                         slot = index,
                         address = format_args!("{at:#x}"),
                         bytes = len,
@@ -3502,7 +3506,9 @@ impl State {
                 rest(0, || host.texture_slot_here(index));
                 there = Some(mapped);
                 if mapped < len {
-                    if mapped <= rest(0, || host.texture_slot_mapped(index)) {
+                    // A changed fingerprint distinguishes rewritten bytes from
+                    // a mip that merely has the same amount mapped as before.
+                    if !changed_without_notice && mapped <= rest(0, || host.texture_slot_mapped(index)) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         outcome(slot_outcome::NO_MORE);
                         tells.tell(index, write, Told::Later(frame, most));

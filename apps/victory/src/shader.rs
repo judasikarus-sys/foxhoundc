@@ -43,13 +43,30 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
         out.extend(sgd5::records(data).map(Source::Packed));
     }
     let raw = memchr::memmem::find_iter(data, b"DXBC")
-        .filter(|&offset| Container::parse(&data[offset..]).is_ok())
-        .map(|offset| Source::Raw {
-            offset,
-            data: &data[offset..],
+        .filter_map(|offset| {
+            let tail = &data[offset..];
+            Container::parse(tail).ok()?;
+            let total = u32::from_le_bytes(tail[0x18..0x1c].try_into().ok()?) as usize;
+            Some(Source::Raw { offset, data: &tail[..total] })
         });
     out.extend(raw);
     out
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[test]
+    fn raw_source_excludes_the_next_container_and_padding() {
+        let mut header = [0u8; 32];
+        header[..4].copy_from_slice(b"DXBC");
+        header[24..28].copy_from_slice(&32u32.to_le_bytes());
+        let bytes = [header.as_slice(), &header, &[1; 8]].concat();
+        let found = sources(&bytes);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|source| source.bytes().as_deref() == Some(header.as_slice())));
+    }
 }
 
 #[derive(Default)]

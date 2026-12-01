@@ -35,7 +35,14 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
         // Names and line endings as they are in every checkout.
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let bytes: Vec<u8> = std::fs::read(path).unwrap_or_default().into_iter().filter(|&b| b != 13).collect();
+        let mut bytes: Vec<u8> = std::fs::read(path).unwrap_or_default().into_iter().filter(|&b| b != 13).collect();
+        if name == "shader_cache.rs" {
+            // Offline scheduling and publication reuse the existing key and encoding.
+            let boundary = b"// Offline shader preparation (outside the translation fingerprint).";
+            if let Some(at) = bytes.windows(boundary.len()).position(|window| window == boundary) {
+                bytes.truncate(at);
+            }
+        }
         hash.update(name.as_bytes());
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(&bytes);

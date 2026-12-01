@@ -135,7 +135,7 @@ fn padded_dim(texels: u32, mip: u32, block: u32) -> u32 {
 }
 
 /// Where one mip lives inside a slice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Mip {
     /// Size in elements (depth 1 unless the texture is 3D).
     pub width: u32,
@@ -152,7 +152,7 @@ pub struct Mip {
     pub tail: Option<Tail>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Tail {
     pub offset: u32,
     pub x: u32,
@@ -688,6 +688,82 @@ impl Layout {
             .min(self.size)
     }
 
+    #[cfg(all(windows, feature = "hybrid-preload"))]
+    pub fn cached_detile_plan(&self, mip: u32, slice: u32, pitch: usize) -> Option<std::sync::Arc<DetilePlan>> {
+        use std::collections::{HashMap, VecDeque};
+        use std::sync::{Arc, LazyLock, Mutex};
+
+        type Key = (Mip, u32, [u32; 3], u64, u64, u32, usize, bool, usize);
+        type Cache = (HashMap<Key, Arc<DetilePlan>>, VecDeque<Key>);
+        static PLANS: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache::default()));
+        let (m, base, inner) = self.detile_geometry(mip, slice)?;
+        let key = (*m, self.desc.element_bytes, self.block, self.alignment, base, inner,
+            self.pattern as *const _ as usize, self.desc.swizzle == Swizzle::LINEAR, pitch);
+        if let Some(plan) = PLANS.lock().unwrap_or_else(|e| e.into_inner()).0.get(&key).cloned() {
+            return Some(plan);
+        }
+        let plan = Arc::new(self.detile_plan(mip, slice, pitch)?);
+        let mut cache = PLANS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache.0.get(&key) {
+            return Some(existing.clone());
+        }
+        if cache.0.len() == 256 && let Some(oldest) = cache.1.pop_front() {
+            cache.0.remove(&oldest);
+        }
+        cache.0.insert(key, plan.clone());
+        cache.1.push_back(key);
+        Some(plan)
+    }
+
+    #[cfg(all(windows, feature = "hybrid-preload"))]
+    pub fn detile_plan(&self, mip: u32, slice: u32, pitch: usize) -> Option<DetilePlan> {
+        let (m, base, inner) = self.detile_geometry(mip, slice)?;
+        let linear = self.desc.swizzle == Swizzle::LINEAR;
+        let rows: Vec<u64> = (0..m.height).map(|y| {
+            base + if linear {
+                u64::from(y) * u64::from(m.pitch) * u64::from(self.desc.element_bytes)
+            } else {
+                self.row(m, y, inner)
+            }
+        }).collect();
+        let mut runs = Vec::new();
+        if linear {
+            runs.push([0, u64::from(m.width) * u64::from(self.desc.element_bytes)]);
+        } else {
+            self.column_runs(m, |offset, _, len| runs.push([offset as u64, len as u64]));
+        }
+        DetilePlan::new(&rows, &runs, pitch)
+    }
+
+    #[cfg(all(windows, feature = "hybrid-preload"))]
+    fn detile_geometry(&self, mip: u32, slice: u32) -> Option<(&Mip, u64, u32)> {
+        let m = self.mips.get(mip as usize)?;
+        if !self.addressable() || self.render_xor.is_some()
+            || self.desc.dimension == Dimension::Tex3d || m.depth != 1
+            || slice >= self.slices || m.width > 16384 || m.height > 16384
+        {
+            return None;
+        }
+        let (slice, inner) = self.split(slice);
+        Some((m, u64::from(slice) * self.slice_size + m.offset, inner))
+    }
+
+    fn column_runs(&self, mip: &Mip, mut push: impl FnMut(usize, usize, usize)) {
+        let n = self.desc.element_bytes as usize;
+        let mut first_linear = 0;
+        let mut first_tiled = self.column(mip, 0) as usize;
+        for x in 1..mip.width {
+            let offset = self.column(mip, x) as usize;
+            let at = x as usize * n;
+            if offset != first_tiled + (at - first_linear) {
+                push(first_tiled, first_linear, at - first_linear);
+                first_tiled = offset;
+                first_linear = at;
+            }
+        }
+        push(first_tiled, first_linear, mip.width as usize * n - first_linear);
+    }
+
     /// Copies one subresource out of tiled memory (the whole texture,
     /// [`Layout::size`] bytes, or the [`Layout::bytes_from`] of the mip)
     /// into linear rows: mip `mip` of array slice
@@ -784,18 +860,7 @@ impl Layout {
         // the same contiguous runs repeat on every row, including mip tails.
         let mut runs = Vec::new();
         if !linear {
-            let mut first_linear = 0;
-            let mut first_tiled = self.column(m, 0) as usize;
-            for x in 1..m.width {
-                let offset = self.column(m, x) as usize;
-                let at = x as usize * n;
-                if offset != first_tiled + (at - first_linear) {
-                    runs.push((first_tiled, first_linear, at - first_linear));
-                    first_tiled = offset;
-                    first_linear = at;
-                }
-            }
-            runs.push((first_tiled, first_linear, bytes - first_linear));
+            self.column_runs(m, |tiled, linear, len| runs.push((tiled, linear, len)));
         }
         // A mip can end partway through the last run. Check the other runs
         // once so each row can copy them as fixed-size chunks.
@@ -833,6 +898,9 @@ impl Layout {
         Ok(())
     }
 }
+
+#[cfg(all(windows, feature = "hybrid-preload"))]
+pub use experimental_memory::preload::DetilePlan;
 
 fn copy_run<const DETILE: bool>(
     src: &[u8],
@@ -1056,6 +1124,165 @@ mod tests {
             samples: 1,
             swizzle,
         }
+    }
+
+    #[cfg(all(windows, feature = "hybrid-preload"))]
+    #[test]
+    fn native_detile_matches_rust_for_padded_rows_and_mip_tails() {
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_64KB_S, Swizzle::SW_4KB_S] {
+            for element in [1, 4, 8, 16] {
+                let mut d = desc(131, 69, 7, element, swizzle);
+                d.depth = 3;
+                let layout = Layout::new(&d).unwrap();
+                let mut tiled = vec![0; layout.size as usize];
+                for (i, byte) in tiled.iter_mut().enumerate() {
+                    *byte = (i.wrapping_mul(71).wrapping_add(i >> 9)) as u8;
+                }
+                for mip in 0..d.mips {
+                    let m = &layout.mips[mip as usize];
+                    let width = (m.width * element) as usize;
+                    let pitch = width + 7;
+                    let len = pitch * (m.height - 1) as usize + width;
+                    for slice in 0..d.depth {
+                        let mut expected = vec![0xb7; len];
+                        let mut actual = expected.clone();
+                        layout.detile(&tiled, mip, slice, &mut expected, pitch, len).unwrap();
+                        let plan = layout.detile_plan(mip, slice, pitch).unwrap();
+                        assert!(!plan.execute(&[], &mut actual));
+                        assert!(actual.iter().all(|&v| v == 0xb7));
+                        assert!(!plan.execute(&tiled, &mut actual[..len - 1]));
+                        assert!(plan.execute(&tiled, &mut actual));
+                        assert_eq!(actual, expected, "{swizzle:?}, {element}, {mip}, {slice}");
+                    }
+                }
+            }
+        }
+        let volume = volume_pitch_layout(Swizzle::LINEAR);
+        assert!(volume.detile_plan(0, 0, 256).is_none());
+        let linear = Layout::new(&desc(16, 16, 1, 4, Swizzle::LINEAR)).unwrap();
+        assert!(linear.detile_plan(0, 0, 63).is_none());
+    }
+
+    #[cfg(all(windows, feature = "hybrid-preload"))]
+    #[test]
+    #[ignore = "standalone detile benchmark"]
+    fn native_detile_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        for (width, height, iterations, working_set) in [
+            (128, 64, 2048, 1), (512, 512, 512, 1),
+            (2048, 1024, 96, 1), (2048, 1024, 64, 16),
+        ] {
+            let layout = Layout::new(&desc(width, height, 1, 4, Swizzle::SW_64KB_S)).unwrap();
+            let pitch = width as usize * 4;
+            let len = pitch * height as usize;
+            let mut buffers: Vec<_> = (0..working_set)
+                .map(|i| (vec![i as u8 + 1; layout.size as usize], vec![0; len]))
+                .collect();
+            let plan = layout.cached_detile_plan(0, 0, pitch).unwrap();
+            let mut timings = [[0.0; 9]; 4];
+            for sample in 0..9 {
+                for step in 0..4 {
+                    let backend = (sample + step) % 4;
+                    let start = Instant::now();
+                    for iteration in 0..iterations {
+                        let index = iteration % working_set;
+                        let (source, dest) = &mut buffers[index];
+                        match backend {
+                            0 => layout.detile(black_box(source), 0, 0, black_box(dest), pitch, len).unwrap(),
+                            1 => assert!(plan.execute(black_box(source), black_box(dest))),
+                            2 => { black_box(layout.detile_plan(0, 0, pitch).unwrap()); }
+                            _ => { black_box(layout.cached_detile_plan(0, 0, pitch).unwrap()); }
+                        }
+                    }
+                    timings[backend][sample] = start.elapsed().as_secs_f64() * 1e6 / iterations as f64;
+                }
+            }
+            print!("{width}x{height} x{working_set}");
+            for (label, times) in ["rust", "native", "create_drop", "cache_hit"].into_iter().zip(&mut timings) {
+                times.sort_unstable_by(f64::total_cmp);
+                print!(" {label}={:.3}/{:.3}/{:.3}us", times[1], times[4], times[7]);
+            }
+            println!(" payload={:.2} GiB/s", len as f64 * 1e6 / timings[1][4] / (1u64 << 30) as f64);
+        }
+
+        let tiny = DetilePlan::new(&[0], &[[0, 4]], 4).unwrap();
+        let small_src = [1, 2, 3, 4];
+        let mut small_dst = [0; 4];
+        const CALLS: u32 = 1_000_000;
+        let start = Instant::now();
+        for _ in 0..CALLS {
+            black_box(&mut small_dst).copy_from_slice(black_box(&small_src));
+        }
+        let direct = start.elapsed() / CALLS;
+        let start = Instant::now();
+        for _ in 0..CALLS {
+            assert!(tiny.execute(black_box(&small_src), black_box(&mut small_dst)));
+        }
+        let ffi = start.elapsed() / CALLS;
+        println!("4-byte copy per call: Rust {direct:?}, native plan validation and ABI {ffi:?}");
+    }
+
+    #[cfg(all(windows, feature = "hybrid-preload"))]
+    #[test]
+    #[ignore = "standalone SIMD benchmark"]
+    fn native_fixed_32_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const PITCH: usize = 8192;
+        const HEIGHT: usize = 1024;
+        let rows: Vec<_> = (0..HEIGHT).map(|y| ((y ^ 1) * PITCH) as u64).collect();
+        let runs: Vec<_> = (0..PITCH / 32).map(|x| [((x ^ 1) * 32) as u64, 32]).collect();
+        let plan = DetilePlan::new(&rows, &runs, PITCH).unwrap();
+        let source = vec![73u8; PITCH * HEIGHT];
+        let mut output = vec![0u8; source.len()];
+        let mut samples = [0.0; 9];
+        for sample in &mut samples {
+            let start = Instant::now();
+            for _ in 0..128 {
+                assert!(plan.execute(black_box(&source), black_box(&mut output)));
+            }
+            *sample = start.elapsed().as_secs_f64() * 1e6 / 128.0;
+        }
+        samples.sort_unstable_by(f64::total_cmp);
+        println!("8 MiB fixed 32-byte runs, p10/p50/p90 {:.3}/{:.3}/{:.3} us",
+            samples[1], samples[4], samples[7]);
+    }
+
+    #[cfg(all(windows, feature = "hybrid-preload"))]
+    #[test]
+    fn native_fixed_runs_short_tail_and_cache_identity() {
+        let source: Vec<_> = (0..384).map(|i| (i * 31 + (i >> 4)) as u8).collect();
+        let runs = [[0, 32], [64, 32], [32, 32], [96, 32], [128, 32], [174, 2]];
+        let plan = DetilePlan::new(&[192, 0], &runs, 176).unwrap();
+        let mut destination = [0xbb; 338];
+        assert!(plan.execute(&source, &mut destination));
+        for (row, offset) in [192, 0].into_iter().enumerate() {
+            let mut out = row * 176;
+            for [start, len] in runs {
+                let range = offset + start as usize..offset + (start + len) as usize;
+                assert_eq!(destination[out..out + len as usize], source[range]);
+                out += len as usize;
+            }
+        }
+        assert_eq!(destination[162..176], [0xbb; 14]);
+
+        let d = desc(256, 128, 1, 4, Swizzle::SW_64KB_S);
+        let first = Layout::new(&d).unwrap().cached_detile_plan(0, 0, 1024).unwrap();
+        let second = Layout::new(&d).unwrap().cached_detile_plan(0, 0, 1024).unwrap();
+        let padded = Layout::new(&d).unwrap().cached_detile_plan(0, 0, 1280).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert!(!std::sync::Arc::ptr_eq(&first, &padded));
+
+        let layout = Layout::new(&desc(2051, 67, 1, 4, Swizzle::SW_64KB_S)).unwrap();
+        let tiled: Vec<_> = (0..layout.size).map(|i| (i * 17 + (i >> 11)) as u8).collect();
+        let pitch = 2051 * 4 + 19;
+        let len = 66 * pitch + 2051 * 4;
+        let mut expected = vec![0xbb; len];
+        let mut actual = expected.clone();
+        layout.detile(&tiled, 0, 0, &mut expected, pitch, len).unwrap();
+        assert!(layout.detile_plan(0, 0, pitch).unwrap().execute(&tiled, &mut actual));
+        assert_eq!(actual, expected);
     }
 
     #[test]

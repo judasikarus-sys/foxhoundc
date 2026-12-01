@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$AgilityDir,
-    [string]$GccBin = 'G:\msys64\ucrt64\bin'
+    [string]$GccBin = 'G:\msys64\ucrt64\bin',
+    [switch]$CheckNumerics
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,6 +39,18 @@ try {
     $dll = Join-Path $bin 'fox_bc7_entropy.dll'
     & $gxx -std=c++17 -O2 -fno-lto -Wall -Wextra -Werror -shared -static-libgcc -static-libstdc++ (Join-Path $native 'bc7_entropy.cpp') (Join-Path $native 'bc7_blocks.cpp') (Join-Path $obj 'memory.o') (Join-Path $obj 'preload.o') (Join-Path $obj 'preload_cache.o') (Join-Path $obj 'resource_admin.o') -o $dll
     if ($LASTEXITCODE) { throw 'Native BC7 DLL build failed.' }
+    if ($CheckNumerics) {
+        $gfortran = Join-Path $GccBin 'gfortran.exe'
+        & $gcc -std=c17 -O3 -Wall -Wextra -Werror -c (Join-Path $native 'bc7_check.c') -o (Join-Path $obj 'numerical-check.o')
+        if ($LASTEXITCODE) { throw 'Numerical test harness compilation failed.' }
+        & $gfortran -std=f2018 -O3 -Wall -Wextra -Werror -J $obj -c (Join-Path $native 'cache_analytics.f90') -o (Join-Path $obj 'fortran.o')
+        if ($LASTEXITCODE) { throw 'Optional Fortran numerical build failed.' }
+        $check = Join-Path $obj 'numerical-check.exe'
+        & $gxx -std=c++20 -O3 -Wall -Wextra -Werror (Join-Path $native 'resources.cpp') (Join-Path $native 'bc7_entropy.cpp') (Join-Path $obj 'numerical-check.o') (Join-Path $obj 'fortran.o') (Join-Path $obj 'resource_admin.o') -o $check
+        if ($LASTEXITCODE) { throw 'Numerical test harness link failed.' }
+        & $check
+        if ($LASTEXITCODE) { throw 'Numerical test harness failed.' }
+    }
     $imports = & $objdump -p $dll
     if ($LASTEXITCODE) { throw 'Native DLL import inspection failed.' }
     foreach ($dep in ($imports | Select-String 'DLL Name:\s*(.+)$')) {

@@ -49,3 +49,35 @@ conflicts, and checksum failures fall back to decoding. The cache uses
 HLSL compute kernels have yet to be added. The standalone GPU readback tests could not initialise the required Shader Model on this Windows 10 test setup. A controlled
 gameplay A/B and review of the existing copy-queue device-error path remain
 necessary before expanding the experiment.
+
+## Plan C continuation on unstable
+
+Hybrid preload separates detiling from copy submission. It requests eight
+below-normal-priority preparation workers by default, capped at available
+logical CPUs minus two on machines with at least three logical CPUs. Use the launcher’s `-PreloadWorkers` option or set
+`VICTORY_PRELOAD_WORKERS` when running the binary directly. Both preparation and copy submission take top
+mips first, preserving FIFO within each priority. Ordinary work leaves
+16 MiB of the normal budget available for urgent work.
+
+Admission charges title bytes and the D3D12 upload footprint before staging
+allocation. The reservation covers preparation, ready work, and outstanding
+copy fences. The existing staging pool and upload-ahead copy queue are shared
+by the pipeline. The workers also reuse the existing read scratch, retaining
+up to 4 MiB per worker and 32 MiB total. The copy workers can each have a
+batch in flight while preparation continues. A draw can take over an upload that is still queued
+or prepared. A draw touching an actively copied texture synchronizes only
+with that texture. The existing decoration-bake completion path stays in use.
+
+The job checks its staging and host generation before preparation, before
+copy recording, and when retiring the fence. Descriptor publication also
+checks the descriptor key and current host generation. Failed or stale
+uploads make the slot due again. Staging stays leased until the batch fence
+completes or the device is removed.
+
+Use `-Backend FRAN -Preload TILL -PreloadCache FRAN` for initial validation.
+BC7 TILL remains independently selectable. The hybrid logs report preparation
+queue delay and detiling time, sampled and peak outstanding depth, reserved
+bytes, copy-fence time, and end-to-end completion time. Time with pending
+preparation and no ready or active upload batch is a starvation proxy.
+Use the existing `victory_gpu::frame_times` lines for stalls above 50 ms and
+100 ms and for p95, p99, and worst present intervals.

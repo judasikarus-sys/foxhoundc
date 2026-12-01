@@ -460,3 +460,6 @@ mod tests {
         assert_eq!(decode(b"VSH0"), None);
     }
 }
+// Offline shader preparation (outside the translation fingerprint).
+#[path = "shader_precompile.rs"]
+pub mod offline;

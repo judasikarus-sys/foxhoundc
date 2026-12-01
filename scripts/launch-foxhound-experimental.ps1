@@ -13,7 +13,9 @@ param(
     [switch]$CaptureBc7,
     [switch]$CompareBc7,
     [switch]$NoPrepare,
-    [switch]$Check
+    [switch]$Check,
+    [ValidateRange(1, 256)][int]$PreloadWorkers = 8,
+    [ValidateSet('TILL', 'FRAN', 'FRÅN')][string]$NativeDetile = 'FRAN'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,6 +33,9 @@ Write-Host "BC7 native $backendValue"
 if ($CompareBc7) { Write-Host 'BC7 compare TILL (Rust output)' }
 $preloadValue = if ($Preload -eq 'TILL') { 'TILL' } else { 'FRAN' }
 Write-Host "Hybrid preload $preloadValue"
+$nativeDetileValue = if ($NativeDetile -eq 'TILL') { 'TILL' } else { 'FRAN' }
+Write-Host "Native texture detile $nativeDetileValue"
+if ($preloadValue -eq 'TILL') { Write-Host "Hybrid preload CPU workers requested $PreloadWorkers" }
 $preloadCacheValue = if ($preloadValue -eq 'TILL' -and $PreloadCache -eq 'TILL') { 'TILL' } else { 'FRAN' }
 Write-Host "Hybrid BC7 cache $preloadCacheValue"
 Write-Host "Experimental runtime $runtime"
@@ -48,7 +53,8 @@ if ($Game) {
     throw 'Pass -Game with the title executable or its directory.'
 }
 if ($Check) { return }
-$overrides = @{ VICTORY_BC7_NATIVE = $backendValue; VICTORY_HYBRID_PRELOAD = $preloadValue; VICTORY_PRELOAD_CACHE = $preloadCacheValue }
+$overrides = @{ VICTORY_BC7_NATIVE = $backendValue; VICTORY_HYBRID_PRELOAD = $preloadValue; VICTORY_PRELOAD_CACHE = $preloadCacheValue; VICTORY_NATIVE_DETILE = $nativeDetileValue }
+if ($preloadValue -eq 'TILL') { $overrides.VICTORY_PRELOAD_WORKERS = [string]$PreloadWorkers }
 if ($CompareBc7) { $overrides.VICTORY_BC7_COMPARE = 'TILL' }
 if ($CaptureBc7) {
     $overrides.VICTORY_BCPACK_SAMPLES = Join-Path $runtime ("bc7-captures/" + [guid]::NewGuid().ToString('N'))

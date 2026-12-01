@@ -503,6 +503,14 @@ namespace Foxhound
                     new string[] { "full", "warn" },
                     new string[] { "Full (for bug reports)", "Warnings only" },
                     "What a run writes to its log file (about 50 MB an hour when full; the last 8 logs are kept)."),
+                new Opt("native_detile", "Texture detile", false, "FRAN",
+                    new string[] { "FRAN", "TILL" },
+                    new string[] { "Rust (FRAN)", "Experimental native (TILL)" },
+                    "Reuses native texture copy plans in a hybrid-preload build. BC7 and preload have separate settings."),
+                new Opt("native_detile", "Texture detile", false, "FRAN",
+                    new string[] { "FRAN", "TILL" },
+                    new string[] { "Rust (FRAN)", "Experimental native (TILL)" },
+                    "Reuses native texture copy plans in a hybrid-preload build. BC7 and preload have separate settings."),
             };
         }
 
@@ -639,6 +647,8 @@ namespace Foxhound
             }
             env["VICTORY_LOG"] = s.Get("log", "full") == "warn" ? "warn" : "info";
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
+            env["VICTORY_NATIVE_DETILE"] = s.Get("native_detile", "FRAN").Equals("TILL", StringComparison.OrdinalIgnoreCase) ? "TILL" : "FRAN";
+            env["VICTORY_NATIVE_DETILE"] = s.Get("native_detile", "FRAN").Equals("TILL", StringComparison.OrdinalIgnoreCase) ? "TILL" : "FRAN";
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
                 string line = raw.Trim();

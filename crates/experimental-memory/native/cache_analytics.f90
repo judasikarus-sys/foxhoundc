@@ -28,3 +28,27 @@ contains
         status = 0
     end function reconstruct
 end module fox_bc7_residual
+
+module fox_cache_analytics
+    use, intrinsic :: iso_c_binding, only: c_int32_t, c_int64_t, c_double
+    implicit none
+contains
+    function demand_ema(count, alpha, previous, observed, output) &
+            bind(C, name="fox_demand_ema_fortran") result(status)
+        integer(c_int32_t), value :: count
+        real(c_double), value :: alpha
+        real(c_double), intent(in) :: previous(*), observed(*)
+        real(c_double), intent(inout) :: output(*)
+        integer(c_int32_t) :: status
+        integer(c_int64_t) :: i
+        real(c_double) :: history_weight
+
+        status = 1
+        if (count < 0 .or. .not. (alpha >= 0.0_c_double .and. alpha <= 1.0_c_double)) return
+        history_weight = 1.0_c_double - alpha
+        do i = 1, count
+            output(i) = history_weight * previous(i) + alpha * observed(i)
+        end do
+        status = 0
+    end function demand_ema
+end module fox_cache_analytics
