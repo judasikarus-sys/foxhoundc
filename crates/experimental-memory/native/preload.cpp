@@ -1,8 +1,12 @@
 #include "preload.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
+#include <list>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 #if defined(__GNUC__) && defined(__x86_64__) && !defined(FOX_DETILE_DISABLE_AVX2)
 #include <immintrin.h>
@@ -259,4 +263,119 @@ extern "C" int32_t fox_detile_execute_v1(const fox_detile_plan *plan,
 extern "C" void fox_detile_destroy_v1(fox_detile_plan *plan)
 {
     delete plan;
+}
+
+namespace {
+using TextureKey = std::array<uint8_t, 32>;
+constexpr uint64_t texture_ram_max = 16ull << 30;
+constexpr uint32_t texture_payload_max = 2u << 20;
+constexpr uint64_t texture_entry_overhead = 256;
+
+struct TextureKeyHash {
+    size_t operator()(const TextureKey &key) const noexcept {
+        size_t hash;
+        std::memcpy(&hash, key.data(), sizeof(hash));
+        return hash;
+    }
+};
+}
+
+struct fox_texture_ram {
+    struct Entry {
+        TextureKey key;
+        std::unique_ptr<uint8_t[]> data;
+        uint32_t size;
+    };
+    std::mutex lock;
+    std::list<Entry> recent;
+    std::unordered_map<TextureKey, std::list<Entry>::iterator, TextureKeyHash> index;
+    uint64_t bytes = 0, hits = 0, misses = 0, evicted = 0, refused = 0;
+
+    void trim(uint64_t budget) {
+        while (bytes > budget) {
+            const auto &last = recent.back();
+            bytes -= last.size + texture_entry_overhead;
+            index.erase(last.key);
+            recent.pop_back();
+            ++evicted;
+        }
+        if (budget == 0 && recent.empty()) {
+            decltype(index) empty;
+            index.swap(empty);
+        }
+    }
+};
+
+extern "C" fox_texture_ram *fox_texture_ram_create_v1()
+{
+    try { return new fox_texture_ram{}; } catch (...) { return nullptr; }
+}
+
+extern "C" void fox_texture_ram_destroy_v1(fox_texture_ram *cache)
+{
+    delete cache;
+}
+
+extern "C" int32_t fox_texture_ram_read_v1(fox_texture_ram *cache, const uint8_t *key,
+    uint8_t *output, uint32_t size, uint64_t budget)
+{
+    if (!cache || !key || !output || !size || size > texture_payload_max) return 0;
+    try {
+        const std::lock_guard guard(cache->lock);
+        cache->trim(std::min(budget, texture_ram_max));
+        TextureKey identity;
+        std::memcpy(identity.data(), key, identity.size());
+        const auto found = cache->index.find(identity);
+        if (found == cache->index.end() || found->second->size != size) {
+            ++cache->misses;
+            return 0;
+        }
+        cache->recent.splice(cache->recent.begin(), cache->recent, found->second);
+        std::memcpy(output, found->second->data.get(), size);
+        ++cache->hits;
+        return 1;
+    } catch (...) { return 0; }
+}
+
+extern "C" int32_t fox_texture_ram_write_v1(fox_texture_ram *cache, const uint8_t *key,
+    const uint8_t *input, uint32_t size, uint64_t budget)
+{
+    if (!cache || !key || !input || !size || size > texture_payload_max) return 0;
+    try {
+        const std::lock_guard guard(cache->lock);
+        budget = std::min(budget, texture_ram_max);
+        cache->trim(budget);
+        TextureKey identity;
+        std::memcpy(identity.data(), key, identity.size());
+        const auto existing = cache->index.find(identity);
+        if (existing != cache->index.end()) return existing->second->size == size;
+        const auto charge = texture_entry_overhead + size;
+        if (charge > budget) {
+            ++cache->refused;
+            return 0;
+        }
+        cache->trim(budget - charge);
+        auto data = std::make_unique_for_overwrite<uint8_t[]>(size);
+        std::memcpy(data.get(), input, size);
+        cache->recent.push_front({identity, std::move(data), size});
+        try {
+            cache->index.emplace(identity, cache->recent.begin());
+        } catch (...) {
+            cache->recent.pop_front();
+            throw;
+        }
+        cache->bytes += charge;
+        return 1;
+    } catch (...) { return 0; }
+}
+
+extern "C" void fox_texture_ram_stats_v1(fox_texture_ram *cache, uint64_t *out)
+{
+    if (!cache || !out) return;
+    try {
+        const std::lock_guard guard(cache->lock);
+        const uint64_t values[] = {cache->bytes, cache->index.size(), cache->hits,
+            cache->misses, cache->evicted, cache->refused};
+        std::memcpy(out, values, sizeof(values));
+    } catch (...) {}
 }

@@ -11,7 +11,7 @@ pub mod xma;
 /// Experimental admission policy shared by the existing upload and storage workers.
 pub mod preload {
     #[cfg(all(windows, feature = "hybrid-preload"))]
-    pub use experimental_memory::preload::{cache_read, cache_write, charge, workers};
+    pub use experimental_memory::preload::{TextureRam, cache_read, cache_write, charge, workers};
     #[cfg(not(all(windows, feature = "hybrid-preload")))]
     pub fn workers() -> u32 {
         0

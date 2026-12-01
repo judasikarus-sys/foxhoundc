@@ -23,6 +23,18 @@ int32_t fox_detile_execute_v1(const fox_detile_plan *plan, const uint8_t *source
     uint64_t source_len, uint8_t *destination, uint64_t destination_len);
 void fox_detile_destroy_v1(fox_detile_plan *plan);
 
+typedef struct fox_texture_ram fox_texture_ram;
+/* Owns immutable decoded bytes. Keys are 32 bytes. Reads and writes copy
+   borrowed buffers; destroy only after all callers have stopped. */
+fox_texture_ram *fox_texture_ram_create_v1(void);
+void fox_texture_ram_destroy_v1(fox_texture_ram *cache);
+int32_t fox_texture_ram_read_v1(fox_texture_ram *cache, const uint8_t *key,
+    uint8_t *output, uint32_t size, uint64_t budget);
+int32_t fox_texture_ram_write_v1(fox_texture_ram *cache, const uint8_t *key,
+    const uint8_t *input, uint32_t size, uint64_t budget);
+/* Six u64 values: charged bytes, entries, hits, misses, evictions, refusals. */
+void fox_texture_ram_stats_v1(fox_texture_ram *cache, uint64_t *out);
+
 /* path is a NUL-terminated Windows UTF-16 path. key and checksum are
    32 bytes. The writer copies the borrowed buffers before returning. */
 int32_t fox_preload_cache_read(const uint16_t *path, const uint8_t *key,

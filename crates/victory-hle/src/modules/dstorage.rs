@@ -33,6 +33,8 @@ use victory_formats::bcpack::{self, Tables};
 #[cfg(feature = "hybrid-preload")]
 #[path = "dstorage_preload_cache.rs"]
 mod preload_cache;
+#[cfg(feature = "hybrid-preload")]
+static RAM_IO_BYTES: AtomicU64 = AtomicU64::new(0);
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
@@ -809,7 +811,27 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
+        #[cfg(feature = "hybrid-preload")]
+        let ram_charge = preload_cache::ram_enabled().then(|| {
+            let extra = !victory_formats::preload::enabled()
+                && job.request.options & (ZLIB | BCPACK) == (ZLIB | BCPACK);
+            let intermediate = if extra { u64::from(job.request.intermediate_size) } else { 0 };
+            // A fragmented page destination can require an output buffer.
+            // Reserve its size even when the pages turn out to be contiguous.
+            let destination = if job.request.options & PAGE_DESTINATION != 0 {
+                u64::from(job.request.destination_size)
+            } else {
+                0
+            };
+            let bytes = job.staging + intermediate + destination;
+            RAM_IO_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            bytes
+        });
         let result = execute(&job.request);
+        #[cfg(feature = "hybrid-preload")]
+        if let Some(bytes) = ram_charge {
+            RAM_IO_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        }
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -1484,6 +1506,9 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let mut source_buffer = Scratch::take(&READ_SCRATCH);
     let mut inflate_buffer = Scratch::take(&INFLATE_SCRATCH);
+    #[cfg(feature = "hybrid-preload")]
+    let ram_started = (bc == 7 && options & MEMORY_SOURCE == 0 && victory_gpu::texture_ram_stats_enabled())
+        .then(std::time::Instant::now);
     let source = read_source(request, &mut source_buffer.bytes).map_err(|hr| fail(hr, "reading the source"))?;
     let decode_started = victory_formats::preload::enabled().then(std::time::Instant::now);
     // The console's order: zlib first, then BCPack.
@@ -1501,13 +1526,22 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         Some(tables) => {
             let decode = |out: &mut [u8]| bcpack::decode(bc, source, out, tables);
             #[cfg(feature = "hybrid-preload")]
-            let result = if bc == 7 && !bcpack::bc7_compare_enabled() { preload_cache::decode(source, out, decode) } else { decode(out) };
+            let result = if bc == 7 && !bcpack::bc7_compare_enabled() {
+                preload_cache::decode(source, out, options & MEMORY_SOURCE == 0,
+                    || RAM_IO_BYTES.load(Ordering::Relaxed), decode)
+            } else {
+                decode(out)
+            };
             #[cfg(not(feature = "hybrid-preload"))]
             let result = decode(out);
             result.map(|()| out.len()).map_err(|e| fail(INVALID_DATA, &e.to_string()))
         }
         None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
+    #[cfg(feature = "hybrid-preload")]
+    if let Some(started) = ram_started {
+        preload_cache::note_ready(started);
+    }
     if let Some(started) = decode_started {
         DECODE_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
@@ -2530,6 +2564,8 @@ mod tests {
     fn bc7_queue_uses_selected_backend_for_raw_and_zlib() {
         with_test_tables();
         let [native_before, _] = bcpack::bc7_native_counts();
+        #[cfg(feature = "hybrid-preload")]
+        let hits_before = preload_cache::ram_hits();
         let [checked_before, different_before, _] = bcpack::bc7_compare_counts();
         for zlib in [false, true] {
             let source = if zlib { compress_zlib(BC7_STREAM) } else { BC7_STREAM.to_vec() };
@@ -2546,10 +2582,60 @@ mod tests {
             assert_eq!(output, [64, 213, 127, 0, 0, 0, 126, 128, 1, 0, 0, 0, 0, 0, 0, 0]);
         }
         let [native_after, _] = bcpack::bc7_native_counts();
-        assert_eq!(native_after - native_before, if bcpack::bc7_native_enabled() { 2 } else { 0 });
+        #[cfg(feature = "hybrid-preload")]
+        let hits = preload_cache::ram_hits() - hits_before;
+        #[cfg(feature = "hybrid-preload")]
+        if preload_cache::ram_enabled() && !bcpack::bc7_compare_enabled()
+            && victory_gpu::texture_ram_budget(16 << 30, 0) >= 272
+        {
+            assert_eq!(hits, 1, "raw and zlib decode to the same immutable BC7 payload");
+        }
+        #[cfg(not(feature = "hybrid-preload"))]
+        let hits = 0;
+        assert_eq!(native_after - native_before, if bcpack::bc7_native_enabled() { 2 - hits } else { 0 });
         let [checked_after, different_after, _] = bcpack::bc7_compare_counts();
         assert_eq!(checked_after - checked_before, if bcpack::bc7_compare_enabled() { 2 } else { 0 });
         assert_eq!(different_after, different_before);
+    }
+
+    #[cfg(feature = "hybrid-preload")]
+    #[test]
+    #[ignore = "standalone RAM texture benchmark"]
+    fn ram_bc7_benchmark() {
+        with_test_tables();
+        let tables = bcpack_tables().unwrap();
+        let decode = |out: &mut [u8]| bcpack::decode(7, BC7_STREAM, out, tables);
+        let mut expected = [0; 16];
+        decode(&mut expected).unwrap();
+        for repetition in 1..=5 {
+            for mode in ["off", "cold", "warm"] {
+                let mut elapsed = std::time::Duration::ZERO;
+                let mut hits = 0;
+                let mut out = [0; 16];
+                let warm = victory_formats::preload::TextureRam::new().unwrap();
+                let budget = || 16 << 30;
+                if mode == "warm" {
+                    preload_cache::decode_ram(&warm, BC7_STREAM, &mut out, budget, decode).unwrap();
+                }
+                for _ in 0..512 {
+                    out.fill(0);
+                    let cold = (mode == "cold").then(|| victory_formats::preload::TextureRam::new().unwrap());
+                    let start = std::time::Instant::now();
+                    if mode == "off" {
+                        decode(&mut out).unwrap();
+                    } else {
+                        preload_cache::decode_ram(cold.as_ref().unwrap_or(&warm), BC7_STREAM, &mut out, budget, decode).unwrap();
+                    }
+                    elapsed += start.elapsed();
+                    assert_eq!(out, expected);
+                }
+                if mode == "warm" {
+                    hits = warm.stats()[2];
+                    assert_eq!(hits, 512);
+                }
+                println!("RAM_BENCH {repetition} {mode} {:.6} {hits}", elapsed.as_secs_f64() * 1e6 / 512.0);
+            }
+        }
     }
 
     /// Two BC4 blocks from the format's test encoder: endpoints 10, -3 with

@@ -71,6 +71,8 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+#[cfg(all(windows, feature = "hybrid-preload"))]
+pub use residency::{texture_ram_budget, texture_ram_stats_enabled};
 pub mod resource;
 pub mod root;
 #[cfg(windows)]

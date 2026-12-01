@@ -10946,6 +10946,8 @@ impl Meter {
             return;
         }
         frame_times_line(&mut self.intervals);
+        #[cfg(feature = "hybrid-preload")]
+        crate::residency::log_texture_ram_window();
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();

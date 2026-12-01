@@ -1,5 +1,57 @@
 use std::sync::OnceLock;
 
+pub struct TextureRam(std::ptr::NonNull<std::ffi::c_void>);
+
+// SAFETY: the cache serializes access to its owned buffers and never
+// exports a pointer into an entry.
+unsafe impl Send for TextureRam {}
+// SAFETY: reads, writes and statistics take the native cache's mutex.
+unsafe impl Sync for TextureRam {}
+
+impl TextureRam {
+    pub fn new() -> Option<Self> {
+        // SAFETY: the returned non-null handle has a single owner.
+        std::ptr::NonNull::new(unsafe { fox_texture_ram_create_v1() }).map(Self)
+    }
+
+    pub fn read(&self, key: &[u8; 32], out: &mut [u8], budget: u64) -> bool {
+        let Ok(size) = u32::try_from(out.len()) else { return false };
+        // SAFETY: valid key and destination buffers borrowed only for the call.
+        unsafe { fox_texture_ram_read_v1(self.0.as_ptr(), key.as_ptr(), out.as_mut_ptr(), size, budget) != 0 }
+    }
+
+    pub fn write(&self, key: &[u8; 32], input: &[u8], budget: u64) -> bool {
+        let Ok(size) = u32::try_from(input.len()) else { return false };
+        // SAFETY: the cache copies both borrowed buffers before returning.
+        unsafe { fox_texture_ram_write_v1(self.0.as_ptr(), key.as_ptr(), input.as_ptr(), size, budget) != 0 }
+    }
+
+    pub fn stats(&self) -> [u64; 6] {
+        let mut values = [0; 6];
+        // SAFETY: the ABI writes six u64 values.
+        unsafe { fox_texture_ram_stats_v1(self.0.as_ptr(), values.as_mut_ptr()) };
+        values
+    }
+}
+
+impl Drop for TextureRam {
+    fn drop(&mut self) {
+        // SAFETY: the handle's unique owner drops it after all borrows end.
+        unsafe { fox_texture_ram_destroy_v1(self.0.as_ptr()) };
+    }
+}
+
+#[link(name = "fox_bc7_entropy", kind = "raw-dylib")]
+unsafe extern "C" {
+    fn fox_texture_ram_create_v1() -> *mut std::ffi::c_void;
+    fn fox_texture_ram_destroy_v1(cache: *mut std::ffi::c_void);
+    fn fox_texture_ram_read_v1(cache: *mut std::ffi::c_void, key: *const u8,
+        out: *mut u8, size: u32, budget: u64) -> i32;
+    fn fox_texture_ram_write_v1(cache: *mut std::ffi::c_void, key: *const u8,
+        input: *const u8, size: u32, budget: u64) -> i32;
+    fn fox_texture_ram_stats_v1(cache: *mut std::ffi::c_void, out: *mut u64);
+}
+
 pub struct DetilePlan(std::ptr::NonNull<std::ffi::c_void>);
 
 // SAFETY: creation takes copies. The native plan is immutable during execution

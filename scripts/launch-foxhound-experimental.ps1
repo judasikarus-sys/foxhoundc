@@ -15,7 +15,10 @@ param(
     [switch]$NoPrepare,
     [switch]$Check,
     [ValidateRange(1, 256)][int]$PreloadWorkers = 8,
-    [ValidateSet('TILL', 'FRAN', 'FRÅN')][string]$NativeDetile = 'FRAN'
+    [ValidateSet('TILL', 'FRAN', 'FRÅN')][string]$NativeDetile = 'FRAN',
+    [ValidateSet('TILL', 'FRAN', 'FRÅN')][string]$RamOffload = 'FRAN',
+    [ValidateRange(1, 16)][int]$RamCacheGB = 16,
+    [switch]$RamStudy
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,6 +41,11 @@ Write-Host "Native texture detile $nativeDetileValue"
 if ($preloadValue -eq 'TILL') { Write-Host "Hybrid preload CPU workers requested $PreloadWorkers" }
 $preloadCacheValue = if ($preloadValue -eq 'TILL' -and $PreloadCache -eq 'TILL') { 'TILL' } else { 'FRAN' }
 Write-Host "Hybrid BC7 cache $preloadCacheValue"
+$ramValue = if ($RamOffload -eq 'TILL') { 'TILL' } else { 'FRAN' }
+if (($RamStudy -or $ramValue -eq 'TILL') -and ($preloadValue -eq 'TILL' -or $PreloadCache -eq 'TILL')) {
+    throw 'The RAM texture trial requires hybrid preload and its disk cache off.'
+}
+Write-Host "Texture RAM cache $ramValue (cap $RamCacheGB GiB)"
 Write-Host "Experimental runtime $runtime"
 $cache = if ($CacheDir) {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CacheDir)
@@ -54,6 +62,16 @@ if ($Game) {
 }
 if ($Check) { return }
 $overrides = @{ VICTORY_BC7_NATIVE = $backendValue; VICTORY_HYBRID_PRELOAD = $preloadValue; VICTORY_PRELOAD_CACHE = $preloadCacheValue; VICTORY_NATIVE_DETILE = $nativeDetileValue }
+if ($RamStudy -or $ramValue -eq 'TILL') {
+    $overrides.VICTORY_RAM_OFFLOAD = $ramValue
+    $overrides.VICTORY_RAM_CACHE_GB = [string]$RamCacheGB
+    $overrides.VICTORY_RAM_STATS = 'TILL'
+    $overrides.VICTORY_RAM_PREFETCH = 'FRAN'
+    $overrides.VICTORY_NVME_OFFLOAD = 'FRAN'
+    $overrides.VICTORY_THIN = '1'
+    $overrides.VICTORY_THIN_BAKE = '2'
+    $overrides.VICTORY_TEXTURE_NO_WAIT = '0'
+}
 if ($preloadValue -eq 'TILL') { $overrides.VICTORY_PRELOAD_WORKERS = [string]$PreloadWorkers }
 if ($CompareBc7) { $overrides.VICTORY_BC7_COMPARE = 'TILL' }
 if ($CaptureBc7) {

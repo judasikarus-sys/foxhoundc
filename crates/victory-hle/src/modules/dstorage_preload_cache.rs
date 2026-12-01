@@ -1,4 +1,3 @@
-#[cfg(not(test))]
 use std::sync::OnceLock;
 
 use std::{
@@ -11,8 +10,78 @@ static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 static INVALID: AtomicU64 = AtomicU64::new(0);
 static WRITE_REFUSED: AtomicU64 = AtomicU64::new(0);
+static RAM: OnceLock<Option<(victory_formats::preload::TextureRam, u64)>> = OnceLock::new();
+static READY_US: AtomicU64 = AtomicU64::new(0);
+static READY_COUNT: AtomicU64 = AtomicU64::new(0);
+static READY_MAX_US: AtomicU64 = AtomicU64::new(0);
+static EFFECTIVE_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+fn ram() -> Option<&'static (victory_formats::preload::TextureRam, u64)> {
+    RAM.get_or_init(|| {
+        let enabled = std::env::var("VICTORY_RAM_OFFLOAD").is_ok_and(|v| v.eq_ignore_ascii_case("TILL"));
+        if !enabled {
+            return None;
+        }
+        let gib = std::env::var("VICTORY_RAM_CACHE_GB").ok()
+            .and_then(|value| value.parse::<u64>().ok()).unwrap_or(16).min(16);
+        Some((victory_formats::preload::TextureRam::new()?, gib << 30))
+    }).as_ref()
+}
+
+pub(super) fn ram_enabled() -> bool {
+    ram().is_some()
+}
+
+pub(super) fn note_ready(start: std::time::Instant) {
+    let us = start.elapsed().as_micros() as u64;
+    READY_US.fetch_add(us, Relaxed);
+    READY_COUNT.fetch_add(1, Relaxed);
+    READY_MAX_US.fetch_max(us, Relaxed);
+}
+
+pub(super) fn decode_ram<E>(
+    cache: &victory_formats::preload::TextureRam,
+    source: &[u8],
+    out: &mut [u8],
+    budget: impl Fn() -> u64,
+    decode: impl FnOnce(&mut [u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    if !(16..=2 << 20).contains(&out.len()) || !out.len().is_multiple_of(16) {
+        return decode(out);
+    }
+    let room = budget();
+    EFFECTIVE_BUDGET.store(room, Relaxed);
+    let mut hash = blake3::Hasher::new();
+    // In-process only. DirectStorage uses one immutable set of BC7 tables.
+    // Hash the compressed bytes again on each request; changes produce a
+    // different identity even if the guest reuses its resource address.
+    hash.update(b"foxhound-decoded-bc7-ram-v1");
+    hash.update(&[u8::from(victory_formats::bcpack::bc7_native_enabled())]);
+    hash.update(&(out.len() as u32).to_le_bytes());
+    hash.update(source);
+    let key = hash.finalize();
+    if cache.read(key.as_bytes(), out, room) {
+        return Ok(());
+    }
+    decode(out)?;
+    cache.write(key.as_bytes(), out, budget());
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn ram_hits() -> u64 {
+    ram().map_or(0, |(cache, _)| cache.stats()[2])
+}
 
 pub(super) fn log() {
+    if victory_gpu::texture_ram_stats_enabled() {
+        let (configured, [charged, entries, hits, misses, evictions, refusals]) =
+            RAM.get().and_then(Option::as_ref).map_or((0, [0; 6]), |(cache, cap)| (*cap, cache.stats()));
+        tracing::info!(configured_bytes = configured, effective_bytes = EFFECTIVE_BUDGET.load(Relaxed),
+            charged_bytes = charged, entries, hits, misses, evictions, refusals,
+            bc7_requests = READY_COUNT.load(Relaxed), bc7_ready_us = READY_US.load(Relaxed),
+            bc7_ready_max_us = READY_MAX_US.load(Relaxed), "texture RAM cache totals");
+    }
     if root().is_some() {
         tracing::info!(
             hits = HITS.load(Relaxed),
@@ -49,8 +118,13 @@ fn root() -> Option<&'static PathBuf> {
 pub(super) fn decode<E>(
     source: &[u8],
     out: &mut [u8],
+    file_source: bool,
+    in_flight: impl Fn() -> u64,
     decode: impl FnOnce(&mut [u8]) -> Result<(), E>,
 ) -> Result<(), E> {
+    if file_source && let Some((cache, budget)) = ram() {
+        return decode_ram(cache, source, out, || victory_gpu::texture_ram_budget(*budget, in_flight()), decode);
+    }
     let Some(root) =
         root().filter(|_| (16..=256 * 1024).contains(&out.len()) && out.len().is_multiple_of(16))
     else {
@@ -100,6 +174,28 @@ fn decode_at<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ram_cache_reclaims_budget_and_prevents_duplicate_resident_entries() {
+        let cache = victory_formats::preload::TextureRam::new().unwrap();
+        let mut out = [0; 16];
+        let key = [1; 32];
+        assert!(!cache.write(&key, &[3; 16], 271));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| assert!(cache.write(&key, &[3; 16], 272)));
+            }
+        });
+        assert_eq!(cache.stats()[..2], [272, 1]);
+        assert!(cache.read(&key, &mut out, 272));
+        assert_eq!(out, [3; 16]);
+        assert!(!cache.read(&[2; 32], &mut out, 272));
+        assert!(cache.write(&[2; 32], &[4; 16], 272));
+        assert!(!cache.read(&key, &mut out, 272));
+        assert!(!cache.read(&[2; 32], &mut out, 0));
+        assert_eq!(cache.stats()[..2], [0, 0]);
+        assert_eq!(cache.stats()[4], 2);
+    }
 
     #[test]
     fn cache_reads_after_async_publish_and_redecodes_corruption() {

@@ -15,6 +15,66 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
 }
 
+/// Caps optional CPU texture storage before active staging and I/O charges.
+#[cfg(feature = "hybrid-preload")]
+pub fn texture_ram_budget(configured: u64, io_in_flight: u64) -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static ROOM: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::coarse_ms();
+    let next = NEXT.load(Ordering::Relaxed);
+    if now >= next
+        && NEXT.compare_exchange(next, now.saturating_add(250), Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        let room = memory_status().map_or(0, |s| {
+            s.ullAvailPhys.min(s.ullAvailPageFile).saturating_sub(8 * GIB) / 2
+        });
+        ROOM.store(room, Ordering::Relaxed);
+    }
+    if pressured() {
+        return 0;
+    }
+    configured.min(ROOM.load(Ordering::Relaxed))
+        .saturating_sub(crate::texture::live_staging_bytes())
+        .saturating_sub(io_in_flight)
+}
+
+#[cfg(feature = "hybrid-preload")]
+pub fn texture_ram_stats_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("VICTORY_RAM_STATS").is_ok_and(|v| v.eq_ignore_ascii_case("TILL")))
+}
+
+#[cfg(feature = "hybrid-preload")]
+pub(crate) fn log_texture_ram_window() {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if !texture_ram_stats_enabled() {
+        return;
+    }
+    let mut process = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the process is current and the output structure is sized.
+    let working = (unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut process, process.cb) } != 0)
+        .then_some(process.WorkingSetSize);
+    let video = crate::host::host().and_then(|host| host.video_memory_groups());
+    let headroom = memory_status().map(|s| (s.ullAvailPhys, s.ullAvailPageFile));
+    let [footprint, reuploads] = crate::texture::RAM_UPLOAD_STATS.each_ref()
+        .map(|counter| counter.swap(0, Ordering::Relaxed));
+    tracing::info!(
+        dxgi_local_budget_used = ?video.map(|groups| [groups[0][0], groups[0][1]]),
+        dxgi_nonlocal_budget_used = ?video.map(|groups| [groups[1][0], groups[1][1]]),
+        free_physical_and_commit_bytes = ?headroom,
+        process_working_set_bytes = ?working,
+        staging_bytes = crate::texture::live_staging_bytes(),
+        recorded_texture_footprint_bytes = footprint,
+        texture_refresh_reuploads = reuploads,
+        allocation_backoff = upload_refused(),
+        "texture RAM trial window"
+    );
+}
+
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);

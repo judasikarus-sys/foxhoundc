@@ -507,6 +507,10 @@ namespace Foxhound
                     new string[] { "FRAN", "TILL" },
                     new string[] { "Rust (FRAN)", "Experimental native (TILL)" },
                     "Reuses native texture copy plans in a hybrid-preload build. BC7 and preload have separate settings."),
+                new Opt("texture_ram", "Texture RAM cache", false, "FRAN",
+                    new string[] { "FRAN", "4", "8", "16" },
+                    new string[] { "Off (FRAN)", "Up to 4 GiB", "Up to 8 GiB", "Up to 16 GiB" },
+                    "Experimental decoded BC7 cache. The system memory budget may reduce its effective capacity."),
                 new Opt("native_detile", "Texture detile", false, "FRAN",
                     new string[] { "FRAN", "TILL" },
                     new string[] { "Rust (FRAN)", "Experimental native (TILL)" },
@@ -647,6 +651,20 @@ namespace Foxhound
             }
             env["VICTORY_LOG"] = s.Get("log", "full") == "warn" ? "warn" : "info";
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
+            string textureRam = s.Get("texture_ram", "FRAN");
+            if (textureRam == "4" || textureRam == "8" || textureRam == "16")
+            {
+                env["VICTORY_RAM_OFFLOAD"] = "TILL";
+                env["VICTORY_RAM_CACHE_GB"] = textureRam;
+                env["VICTORY_RAM_STATS"] = "TILL";
+                env["VICTORY_RAM_PREFETCH"] = "FRAN";
+                env["VICTORY_NVME_OFFLOAD"] = "FRAN";
+                env["VICTORY_HYBRID_PRELOAD"] = "FRAN";
+                env["VICTORY_PRELOAD_CACHE"] = "FRAN";
+                env["VICTORY_THIN"] = "1";
+                env["VICTORY_THIN_BAKE"] = "2";
+                env["VICTORY_TEXTURE_NO_WAIT"] = "0";
+            }
             env["VICTORY_NATIVE_DETILE"] = s.Get("native_detile", "FRAN").Equals("TILL", StringComparison.OrdinalIgnoreCase) ? "TILL" : "FRAN";
             env["VICTORY_NATIVE_DETILE"] = s.Get("native_detile", "FRAN").Equals("TILL", StringComparison.OrdinalIgnoreCase) ? "TILL" : "FRAN";
             foreach (string raw in s.Get("extra", "").Split('\n'))

@@ -578,6 +578,10 @@ pub(crate) fn live_staging_bytes() -> u64 {
     STAGED[1].load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(feature = "hybrid-preload")]
+pub(crate) static RAM_UPLOAD_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 impl Drop for Staging {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1099,6 +1103,10 @@ impl PreludeUpload {
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
         };
+        #[cfg(feature = "hybrid-preload")]
+        if !first_upload && crate::residency::texture_ram_stats_enabled() {
+            RAM_UPLOAD_STATS[1].fetch_add(1, Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
         // A host copy that took the place of one with fewer levels: the slots
@@ -1129,6 +1137,10 @@ impl PreludeUpload {
     /// `list` (the prelude), the host texture in the copy destination state.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
         let texture = &self.copy.texture;
+        #[cfg(feature = "hybrid-preload")]
+        if crate::residency::texture_ram_stats_enabled() {
+            RAM_UPLOAD_STATS[0].fetch_add(self.staging.bytes, std::sync::atomic::Ordering::Relaxed);
+        }
         // The staging buffer lives as long as `self.staging`, which the
         // list's steps hold until it is reset.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
