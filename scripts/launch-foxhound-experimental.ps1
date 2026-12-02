@@ -18,6 +18,7 @@ param(
     [ValidateSet('TILL', 'FRAN', 'FRÅN')][string]$NativeDetile = 'FRAN',
     [ValidateSet('TILL', 'FRAN', 'FRÅN')][string]$RamOffload = 'FRAN',
     [ValidateRange(1, 16)][int]$RamCacheGB = 16,
+    [ValidateSet('Reference', 'Fortran')][string]$RamBackend = 'Reference',
     [switch]$RamStudy
 )
 
@@ -45,7 +46,12 @@ $ramValue = if ($RamOffload -eq 'TILL') { 'TILL' } else { 'FRAN' }
 if (($RamStudy -or $ramValue -eq 'TILL') -and ($preloadValue -eq 'TILL' -or $PreloadCache -eq 'TILL')) {
     throw 'The RAM texture trial requires hybrid preload and its disk cache off.'
 }
-Write-Host "Texture RAM cache $ramValue (cap $RamCacheGB GiB)"
+Write-Host "Texture RAM cache $ramValue (cap $RamCacheGB GiB, requested backend $RamBackend)"
+Write-Host "Display $Resolution DLSS $Dlss Frame Generation $([bool]$FrameGen)"
+if ($StreamlineDir) {
+    $StreamlineDir = (Resolve-Path -LiteralPath $StreamlineDir).Path
+    Write-Host "Streamline directory $StreamlineDir"
+}
 Write-Host "Experimental runtime $runtime"
 $cache = if ($CacheDir) {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CacheDir)
@@ -65,12 +71,15 @@ $overrides = @{ VICTORY_BC7_NATIVE = $backendValue; VICTORY_HYBRID_PRELOAD = $pr
 if ($RamStudy -or $ramValue -eq 'TILL') {
     $overrides.VICTORY_RAM_OFFLOAD = $ramValue
     $overrides.VICTORY_RAM_CACHE_GB = [string]$RamCacheGB
+    $overrides.VICTORY_RAM_BACKEND = $RamBackend.ToUpperInvariant()
     $overrides.VICTORY_RAM_STATS = 'TILL'
     $overrides.VICTORY_RAM_PREFETCH = 'FRAN'
+    $overrides.VICTORY_DSTORAGE_WORKERS = '12'
     $overrides.VICTORY_NVME_OFFLOAD = 'FRAN'
     $overrides.VICTORY_THIN = '1'
     $overrides.VICTORY_THIN_BAKE = '2'
     $overrides.VICTORY_TEXTURE_NO_WAIT = '0'
+    $overrides.VICTORY_STREAMLINE_PRESENT = '1'
 }
 if ($preloadValue -eq 'TILL') { $overrides.VICTORY_PRELOAD_WORKERS = [string]$PreloadWorkers }
 if ($CompareBc7) { $overrides.VICTORY_BC7_COMPARE = 'TILL' }

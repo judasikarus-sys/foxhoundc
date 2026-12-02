@@ -34,6 +34,19 @@ int32_t fox_texture_ram_write_v1(fox_texture_ram *cache, const uint8_t *key,
     const uint8_t *input, uint32_t size, uint64_t budget);
 /* Six u64 values: charged bytes, entries, hits, misses, evictions, refusals. */
 void fox_texture_ram_stats_v1(fox_texture_ram *cache, uint64_t *out);
+/* Backend selected at creation. 0 = reference, 1 = Fortran. */
+uint32_t fox_texture_ram_backend_v1(const fox_texture_ram *cache);
+
+/* Up to 256 reads. Each request borrows a 32-byte key and a disjoint
+   caller-owned output of size bytes. Returns the number of hits and
+   writes a 0/1 status for each request, including individual invalid reads. */
+typedef struct fox_texture_ram_read_request {
+    const uint8_t *key;
+    uint8_t *output;
+    uint32_t size;
+} fox_texture_ram_read_request;
+uint32_t fox_texture_ram_read_batch_v1(fox_texture_ram *cache,
+    const fox_texture_ram_read_request *requests, uint32_t count, uint64_t budget, uint8_t *statuses);
 
 /* path is a NUL-terminated Windows UTF-16 path. key and checksum are
    32 bytes. The writer copies the borrowed buffers before returning. */

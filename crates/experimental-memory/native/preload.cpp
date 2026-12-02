@@ -3,9 +3,11 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <cstdlib>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <cstdlib>
 #include <unordered_map>
 #include <vector>
 #if defined(__GNUC__) && defined(__x86_64__) && !defined(FOX_DETILE_DISABLE_AVX2)
@@ -280,7 +282,20 @@ struct TextureKeyHash {
 };
 }
 
+#ifdef FOX_TEXTURE_FORTRAN
+extern "C" {
+void *fox_fram_create_v1(int32_t);
+void fox_fram_destroy_v1(void *);
+int32_t fox_fram_request_v1(void *, const uint8_t *, const void *, int32_t, int64_t, int32_t);
+int32_t fox_fram_read_batch_v1(void *, const fox_texture_ram_read_request *, int32_t, int64_t, uint8_t *);
+void fox_fram_stats_v1(void *, uint64_t *);
+}
+#endif
+
 struct fox_texture_ram {
+#ifdef FOX_TEXTURE_FORTRAN
+    void *fortran = nullptr;
+#endif
     struct Entry {
         TextureKey key;
         std::unique_ptr<uint8_t[]> data;
@@ -308,33 +323,104 @@ struct fox_texture_ram {
 
 extern "C" fox_texture_ram *fox_texture_ram_create_v1()
 {
-    try { return new fox_texture_ram{}; } catch (...) { return nullptr; }
-}
+    try {
+        auto cache = std::make_unique<fox_texture_ram>();
 
+#ifdef FOX_TEXTURE_FORTRAN
+        const char *backend = std::getenv("VICTORY_RAM_BACKEND");
+
+        if (backend && std::strcmp(backend, "FORTRAN") == 0) {
+            const char *policy = std::getenv("VICTORY_RAM_POLICY");
+
+            cache->fortran = fox_fram_create_v1(
+                policy && std::strcmp(policy, "ADAPTIVE") == 0
+            );
+        }
+#endif
+        std::fprintf(
+            stderr,
+            "[FOXHOUNDC] Active texture RAM backend: %s\n",
+            fox_texture_ram_backend_v1(cache.get())
+                ? "FORTRAN"
+                : "REFERENCE"
+        );
+
+        return cache.release();
+
+    } catch (...) {
+        return nullptr;
+    }
+}
 extern "C" void fox_texture_ram_destroy_v1(fox_texture_ram *cache)
 {
+#ifdef FOX_TEXTURE_FORTRAN
+    if (cache && cache->fortran) fox_fram_destroy_v1(cache->fortran);
+#endif
     delete cache;
+}
+
+extern "C" uint32_t fox_texture_ram_backend_v1(const fox_texture_ram *cache)
+{
+#ifdef FOX_TEXTURE_FORTRAN
+    return cache && cache->fortran;
+#else
+    (void)cache;
+    return 0;
+#endif
+}
+
+static int32_t texture_ram_read_locked(fox_texture_ram *cache, const uint8_t *key,
+    uint8_t *output, uint32_t size, uint64_t budget)
+{
+    if (!key || !output || !size || size > texture_payload_max) return 0;
+#ifdef FOX_TEXTURE_FORTRAN
+    if (cache->fortran) return fox_fram_request_v1(cache->fortran, key, output, size,
+        std::min(budget, texture_ram_max), 0);
+#endif
+    cache->trim(std::min(budget, texture_ram_max));
+    TextureKey identity;
+    std::memcpy(identity.data(), key, identity.size());
+    const auto found = cache->index.find(identity);
+    if (found == cache->index.end() || found->second->size != size) {
+        ++cache->misses;
+        return 0;
+    }
+    cache->recent.splice(cache->recent.begin(), cache->recent, found->second);
+    std::memcpy(output, found->second->data.get(), size);
+    ++cache->hits;
+    return 1;
 }
 
 extern "C" int32_t fox_texture_ram_read_v1(fox_texture_ram *cache, const uint8_t *key,
     uint8_t *output, uint32_t size, uint64_t budget)
 {
-    if (!cache || !key || !output || !size || size > texture_payload_max) return 0;
+    if (!cache) return 0;
     try {
         const std::lock_guard guard(cache->lock);
-        cache->trim(std::min(budget, texture_ram_max));
-        TextureKey identity;
-        std::memcpy(identity.data(), key, identity.size());
-        const auto found = cache->index.find(identity);
-        if (found == cache->index.end() || found->second->size != size) {
-            ++cache->misses;
-            return 0;
-        }
-        cache->recent.splice(cache->recent.begin(), cache->recent, found->second);
-        std::memcpy(output, found->second->data.get(), size);
-        ++cache->hits;
-        return 1;
+        return texture_ram_read_locked(cache, key, output, size, budget);
     } catch (...) { return 0; }
+}
+
+extern "C" uint32_t fox_texture_ram_read_batch_v1(fox_texture_ram *cache,
+    const fox_texture_ram_read_request *requests, uint32_t count, uint64_t budget, uint8_t *statuses)
+{
+    if (!cache || !requests || !statuses || count > 256) return 0;
+    std::fill_n(statuses, count, uint8_t{0});
+    uint32_t hits = 0;
+    try {
+        const std::lock_guard guard(cache->lock);
+#ifdef FOX_TEXTURE_FORTRAN
+        if (cache->fortran) return fox_fram_read_batch_v1(cache->fortran, requests, count,
+            std::min(budget, texture_ram_max), statuses);
+#endif
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &request = requests[i];
+            statuses[i] = texture_ram_read_locked(cache, request.key, request.output,
+                request.size, budget);
+            hits += statuses[i];
+        }
+    } catch (...) {}
+    return hits;
 }
 
 extern "C" int32_t fox_texture_ram_write_v1(fox_texture_ram *cache, const uint8_t *key,
@@ -344,6 +430,9 @@ extern "C" int32_t fox_texture_ram_write_v1(fox_texture_ram *cache, const uint8_
     try {
         const std::lock_guard guard(cache->lock);
         budget = std::min(budget, texture_ram_max);
+#ifdef FOX_TEXTURE_FORTRAN
+        if (cache->fortran) return fox_fram_request_v1(cache->fortran, key, input, size, budget, 1);
+#endif
         cache->trim(budget);
         TextureKey identity;
         std::memcpy(identity.data(), key, identity.size());
@@ -374,6 +463,12 @@ extern "C" void fox_texture_ram_stats_v1(fox_texture_ram *cache, uint64_t *out)
     if (!cache || !out) return;
     try {
         const std::lock_guard guard(cache->lock);
+#ifdef FOX_TEXTURE_FORTRAN
+        if (cache->fortran) {
+            fox_fram_stats_v1(cache->fortran, out);
+            return;
+        }
+#endif
         const uint64_t values[] = {cache->bytes, cache->index.size(), cache->hits,
             cache->misses, cache->evicted, cache->refused};
         std::memcpy(out, values, sizeof(values));
